@@ -26,6 +26,11 @@
 
 [Sources]
   OpenDbvX64Dxe.c
+  XnBootData.c
+  XnCpu.c
+  XnDeviceTree.c
+  XnMacho.c
+  XnPatches.c
 
 [Packages]
   OpenCorePkg/OpenCorePkg.dec
@@ -54,6 +59,7 @@
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid
   gOcBootEntryProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
 
 [Depex]
   TRUE

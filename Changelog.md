@@ -1,6 +1,20 @@
 OpenCore Changelog
 ==================
 #### Fork additions (dstatstrussia)
+- Added a native x86_64 macOS 27 boot path to `OpenDbvX64Dxe`, ported in C from
+  Anathema's `anathema-xboot`: a full Apple DeviceTree (`/chosen`,
+  `/efi/platform`, `/efi/configuration-table`, `/options`), `BootArgs2` with GOP
+  video and the finalised EFI memory map, a Mach-O/kernel-collection parser with
+  a `KBASE` VA-to-host segment mapping, and a byte-verified kernel patch engine
+  (early VM, kextd-busy, NECP, work-interval, no-kext and AMD lists).  x86_64
+  kernels no longer go through `OcDbtLib`
+- Added AMD support to the native path: `AuthenticAMD` detection, a Haswell
+  family/model/stepping spoof cave, the TSC ratio measured and patched into
+  `tsc_init`, and a `\_SB.PLTF.C0xx` CPU SSDT with a rewritten XSDT/RSDP for
+  firmware that only publishes `ACPI0007` devices
+- Added `Platform/OpenDbvX64Dxe/NATIVE-X64.md` documenting the port, the kernel
+  build the patch tables target (`xnu-13432.41.4`, 26B131) and what is not
+  wired yet
 - Added `OpenDbvX64Dxe` boot entry driver providing a direct kernel boot path for
   macOS 27 (Golden Gate) installers on x86_64 firmware: ARM64 kernels run on the
   dynamic binary translation engine, x86_64 kernels start natively

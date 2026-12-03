@@ -29,6 +29,8 @@
 
 #include <Library/OcCompressionLib/zlib/zlib.h>
 
+#include "XnBoot.h"
+
 #include <Protocol/OcBootEntry.h>
 #include <Protocol/OcLog.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -2809,7 +2811,17 @@ SKIP_READ_APPLE_KERNEL:
   //
   // Create minimal device tree for XNU
   //
-  Status = CreateMinimalDeviceTree (&DeviceTreeBuffer, &DeviceTreeSize);
+  if (!IsArm64) {
+    //
+    // Native x86_64 hand-off: the kernel consumes the full Anathema-style tree
+    // (/chosen with the random seed and memory map, /efi/platform with the bus
+    // frequency, one /efi/configuration-table node per firmware table, and the
+    // platform UUID under /options).
+    //
+    Status = XnBuildDeviceTree (&DeviceTreeBuffer, &DeviceTreeSize);
+  } else {
+    Status = CreateMinimalDeviceTree (&DeviceTreeBuffer, &DeviceTreeSize);
+  }
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN, "DirectKernel: Failed to create device tree - %r\n", Status));
     DeviceTreeBuffer = NULL;
@@ -3340,6 +3352,89 @@ SKIP_READ_APPLE_KERNEL:
     }
 
     //
+    // Anathema-style native hand-off.  Re-parse the re-hosted image into the
+    // segment table the patch engine uses, then apply the byte-verified patch
+    // lists.  Every entry checks its expected bytes first, so a different
+    // kernel build skips the patch instead of corrupting memory.
+    //
+    {
+      XN_KERNEL  XnKernel;
+      BOOLEAN    IsAmd;
+      UINTN      Applied;
+
+      if (!EFI_ERROR (XnKernelParse (KernelBuffer, KernelSize, &XnKernel))) {
+        XnKernel.Bss     = BssBuffer;
+        XnKernel.BssSize = (UINTN)BssTotal;
+
+        IsAmd = XnIsAmdCpu ();
+        DEBUG ((DEBUG_INFO, "XnBoot: native patch pass, amd=%u\n", IsAmd));
+
+        if (IsAmd) {
+          XnAddAmdCpuSsdt (FALSE);
+        }
+
+        Applied  = XnApplyPatchList (&XnKernel, XnEarlyVmPatches, XnEarlyVmPatchCount);
+        Applied += XnApplyPatchList (&XnKernel, XnKextdBusyPatches, XnKextdBusyPatchCount);
+        Applied += XnApplyPatchList (&XnKernel, XnNecpPatches, XnNecpPatchCount);
+        Applied += XnApplyPatchList (&XnKernel, XnWorkIntervalPatches, XnWorkIntervalPatchCount);
+        //
+        // The fork boots the firmware's prelinked kernel cache, so no external
+        // kext block is staged and the no-kext fallback applies.
+        //
+        Applied += XnApplyPatchList (&XnKernel, XnNoKextPatches, XnNoKextPatchCount);
+        if (IsAmd) {
+          UINT8  *SpoofSite;
+          UINT8  *SpoofCave;
+
+          //
+          // Spoof Haswell family/model/stepping.  This replaces the
+          // cpuid_set_cpufamily patch at the same site, which then skips.
+          //
+          SpoofSite = XnKernelVaToHost (&XnKernel, XN_KBASE + 0x3E58A5ULL);
+          SpoofCave = XnKernelVaToHost (&XnKernel, XN_KBASE + 0xC42C00ULL);
+          if ((SpoofSite != NULL) && (SpoofCave != NULL) &&
+              XnBuildAmdCpuidSpoofCave (
+                SpoofSite,
+                7,
+                SpoofCave,
+                26,
+                XN_KBASE + 0xC42C00ULL,
+                XN_KBASE + 0x3E58A5ULL,
+                XN_KBASE + 0x3E58AEULL,
+                XN_KBASE + 0x10BE14CULL,
+                XN_KBASE + 0x10BE14DULL,
+                XN_KBASE + 0x10BE150ULL
+                ))
+          {
+            DEBUG ((DEBUG_INFO, "XnBoot: amd cpuid spoofed to haswell\n"));
+          }
+
+          Applied += XnApplyPatchList (&XnKernel, XnAmdPatches, XnAmdPatchCount);
+        }
+
+        //
+        // tsc_init reads the TSC ratio from MSR_PLATFORM_INFO, which AMD CPUs
+        // do not have.  Measure the TSC against the firmware timer and patch
+        // the ratio in directly.
+        //
+        {
+          UINT32  Ratio;
+          UINT8   *Site;
+
+          Ratio = XnMeasureTscRatio ();
+          Site  = XnKernelVaToHost (&XnKernel, XN_KBASE + 0x40198DULL);
+          if ((Ratio != 0) && (Site != NULL) && XnPatchTscRatioSite (Site, 7, Ratio)) {
+            DEBUG ((DEBUG_INFO, "XnBoot: tsc ratio %u patched\n", Ratio));
+          }
+        }
+
+        DEBUG ((DEBUG_INFO, "XnBoot: %u patches applied\n", Applied));
+      } else {
+        DEBUG ((DEBUG_WARN, "XnBoot: kernel parse failed, patches skipped\n"));
+      }
+    }
+
+    //
     // Capture the EFI memory map (reserved, < 4 GB, page aligned).
     //
     ExitStatus = X86CaptureMemoryMap (
@@ -3429,15 +3524,18 @@ SKIP_READ_APPLE_KERNEL:
       BootArgs->deviceTreeLength    = (UINT32)DeviceTreeSize;
     }
     BootArgs->KC_hdrs_vaddr         = VaBase;
-    BootArgs->MemoryMap             = (UINT32)(UINTN)MemMapBuffer;
-    BootArgs->MemoryMapSize         = (UINT32)MemMapSize;
-    BootArgs->MemoryMapDescriptorSize    = (UINT32)MemMapDescSize;
-    BootArgs->MemoryMapDescriptorVersion = (UINT32)MemMapDescVersion;
+    XnFinalizeBootArgsMmap (
+      BootArgs,
+      (UINT32)(UINTN)MemMapBuffer,
+      (UINT32)MemMapSize,
+      (UINT32)MemMapDescSize,
+      (UINT32)MemMapDescVersion,
+      PhysicalMemorySize
+      );
     BootArgs->efiSystemTable        = (UINT32)TablePhys;
     BootArgs->efiRuntimeServicesPageStart = (UINT32)(TablePhys >> 12);
     BootArgs->efiRuntimeServicesPageCount = (UINT32)TablesPages;
     BootArgs->efiRuntimeServicesVirtualPageStart = TablePhys;
-    BootArgs->PhysicalMemorySize    = PhysicalMemorySize;
     BootArgs->FSBFrequency          = 100000000ULL;   /* 100 MHz nominal */
     BootArgs->pciConfigSpaceBaseAddress = 0xE0000000ULL;
     BootArgs->pciConfigSpaceStartBusNumber = 0;
@@ -3447,6 +3545,9 @@ SKIP_READ_APPLE_KERNEL:
     BootArgs->flags |= kBootArgsFlagInstallUI;
     BootArgs->debugMode = 0;
     AsciiSPrint (BootArgs->CommandLine, BOOT_LINE_LENGTH, "install=1 -v");
+    if (XnApplyGopVideo (BootArgs, TRUE)) {
+      DEBUG ((DEBUG_INFO, "XnBoot: boot args video set\n"));
+    }
 
     Cr3 = (UINT64)(UINTN)PageTable.Pml4;
     DEBUG ((DEBUG_INFO, "DirectKernel: x86 boot ready cr3=0x%llx entry=0x%llx args=0x%llx\n",
